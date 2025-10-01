@@ -28,101 +28,53 @@ Copyright (C) 2023  EMBL/Herman Fung, EMBL/Julia Mahamid
 import os, glob, re, csv
 import numpy as np
 import pandas as pd
-
+import argparse
 from math import floor
 from scipy.spatial.distance import cdist
 
 import mrcfile
-import star_tools.star_tools as st
-
+import starfile
 import warnings
 
-def fix_origins(star, pixel_size, origin_labels=['_rlnOriginX', '_rlnOriginY', '_rlnOriginZ']):
-    for origin_label in origin_labels:
-        if f'{origin_label}Angst' in star.columns:
-            star = st._modCol(
-                star, f'{origin_label}Angst', float(pixel_size), 'division')
-            star = star.rename(columns={f'{origin_label}Angst': origin_label})
-    return star
+
 
 if __name__ == '__main__':
-    
-    starpath = '/(directory)/run_data.star'
-    starpxsize = 6.85
-
-    outcsv = '/(directory)/mito_gem_origin_dist.csv'
-
-    segmemdir = '/(directory)/membrane_segmentation'
-
-    segmempxsize_dict = {
-        '211206' : 13.7,
-        '220330' : 13.7,
-        '220404' : 13.7,
-        '220504' : 13.48,
-        '220506' : 13.7,
-        '220720' : 13.7
-    }
-
-    segmemflipZ_dict = {
-        '211206' : False,
-        '220330' : False,
-        '220404' : False,
-        '220504' : False,
-        '220506' : False,
-        '220720' : False
-    }
-
-    stardf = st._open_star(starpath, mode='new')  # Open star file
-    stardf = fix_origins(stardf, starpxsize)
-
-    tomoname_pattern = re.compile('(.*_TS_*[0-9_]+)((?:.mrc)+.tomostar)')
-
+    parser = argparse.ArgumentParser(description='Calculate distance for a single tomogram')
+    parser.add_argument('--star',type=str,help='Particle coordinate from pytom-particle-pick ')
+    parser.add_argument('--seg',type=str,help='Tomogram file path')
+    parser.add_argument('--pixel',type=float,help='Pixel size of tomogram')
+    args = parser.parse_args()
+    star_path = args.star
+    seg_path = args.seg
+    outcsv = star_path+'.csv'
+    stardf = starfile.read(star_path)  # Open star file
     neighbourlist = []
 
-    for micrograph in stardf['_rlnMicrographName'].unique():
-        idx = stardf.index[stardf['_rlnMicrographName'] == micrograph]
-        tomodate = micrograph.split('_')[0]
-        try:
-            segmempxsize = segmempxsize_dict[tomodate]
-            tomoname = tomoname_pattern.match(micrograph).group(1)
-            matches = glob.glob(''.join([segmemdir,'/',tomoname,'*.mrc']))
-            if matches == []:
-                print(f'Segementation not found for {tomodate} {tomoname}')
-            elif len(matches) > 1:
-                print(f'Multiple possible segmentations found for {tomodate} {tomoname}')
-            else:
-                segmempath = matches[0]
-                print(f'Segmentation found: {segmempath}')
-                with warnings.catch_warnings():
-                    warnings.simplefilter("ignore")
-                    with mrcfile.open(segmempath, mode='r', permissive=True) as mrc:
-                        segmem = mrc.data
-                nz,ny,nx = segmem.shape
-                pd.set_option('display.max_columns', None)
-                if segmem.min() == -128:
-                    segmem = segmem + 128
-                if segmem.max() != 1:
-                    print(f'Segmentation not binary. Terminating...')
-                    continue
-                memb_coords = np.transpose(np.nonzero(segmem)) + 0.5  # all labelled pixels, take center of pixels
-                print(f'Number of nonzero pixels: {memb_coords.size}')
-                for k in idx:
-                    x = (stardf['_rlnCoordinateX'][k] - stardf['_rlnOriginX'][k]) * starpxsize / segmempxsize
-                    y = (stardf['_rlnCoordinateY'][k] - stardf['_rlnOriginY'][k]) * starpxsize / segmempxsize
-                    z = (stardf['_rlnCoordinateZ'][k] - stardf['_rlnOriginZ'][k]) * starpxsize / segmempxsize
-                    if segmemflipZ_dict[tomodate]:
-                        z = nz - z
-                    if memb_coords.size != 0:
-                        distances = cdist(memb_coords,[[z,y,x]])
-                        min_dist = np.amin(distances)
-                        closest_px = memb_coords[np.argmin(distances)]
-                    else:
-                        min_dist = np.nan
-                        closest_px = [np.nan, np.nan, np.nan]
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with mrcfile.open(seg_path, mode='r', permissive=True) as mrc:
+            segmem = mrc.data.copy()
+    nz,ny,nx = segmem.shape
+    pd.set_option('display.max_columns', None)
+    if segmem.min() == -128:
+        segmem = segmem + 128
+    if segmem.max() != 1:
+        print(f'Segmentation not binary. Change every label instead 0 into 1')
+        segmem[segmem != 0] = 1
+    memb_coords = np.transpose(np.nonzero(segmem)) + 0.5  # all labelled pixels, take center of pixels
+    print(f'Number of nonzero pixels: {memb_coords.size}')
+    for _,p in stardf.iterrows():
+        x, y, z = p['rlnCoordinateX'], p['rlnCoordinateY'], p['rlnCoordinateZ']
+        if memb_coords.size != 0:
+            distances = cdist(memb_coords,[[z,y,x]])
+            min_dist = np.amin(distances)
+            closest_px = memb_coords[np.argmin(distances)]
+        else:
+            min_dist = np.nan
+            closest_px = [np.nan, np.nan, np.nan]
 
-                    neighbourlist.append([ micrograph, segmempxsize, x, y, z, closest_px[2], closest_px[1], closest_px[0], min_dist*segmempxsize ])
-        except KeyError:
-            pass
+        neighbourlist.append([ x, y, z, closest_px[2], closest_px[1], closest_px[0], min_dist*args.pixel ])
+
 
     with open(outcsv, 'w', newline='') as f:
         writer = csv.writer(f)
